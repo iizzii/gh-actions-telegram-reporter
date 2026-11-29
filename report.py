@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch GitHub Actions analytics for DEVizzi and iizzii, render a PNG chart, and send to Telegram."""
+"""Fetch GitHub Actions analytics for DEVizzi and iizzii, render multi-panel PNG charts, and send to Telegram."""
 
 from __future__ import annotations
 
@@ -44,7 +44,19 @@ def status_icon(conclusion: str | None, status: str | None) -> str:
     return "⚪"
 
 
-def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> tuple[list[str], list[dict]]:
+def get_failed_step(account: str, repo: str, run_id: int, gh_token: str) -> str:
+    try:
+        jobs = gh_get(f"/repos/{account}/{repo}/actions/runs/{run_id}/jobs", gh_token).get("jobs", [])
+        for j in jobs:
+            for s in j.get("steps", []):
+                if s.get("conclusion") == "failure":
+                    return s.get("name", "unknown step")
+    except Exception:
+        pass
+    return ""
+
+
+def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> tuple[list[str], list[dict], dict]:
     cutoff = datetime.now(IST) - timedelta(hours=hours)
     repos = gh_get(f"/users/{account}/repos?per_page=100", gh_token)
     total_ok = total_fail = total_other = 0
@@ -76,17 +88,21 @@ def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> t
                     continue
                 concl = r.get("conclusion")
                 stat = r.get("status")
+                fail_note = ""
                 if concl == "success":
                     r_ok += 1
                 elif concl == "failure":
                     r_fail += 1
+                    step = get_failed_step(account, repo, r["id"], gh_token)
+                    if step:
+                        fail_note = f" — <i>{step}</i>"
                 else:
                     r_other += 1
                 icon = status_icon(concl, stat)
                 start_s = fmt_ist(r["created_at"])
                 end_s = fmt_ist(r["updated_at"]).split(" ")[1]
                 trig = r.get("event", "")
-                run_lines.append(f"  {icon} <code>{wf_name}</code> {start_s}→{end_s} ({trig})")
+                run_lines.append(f"  {icon} <code>{wf_name}</code> {start_s}→{end_s} ({trig}){fail_note}")
 
         if run_lines:
             total_ok += r_ok
@@ -106,31 +122,43 @@ def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> t
     ]
     if not repo_blocks:
         header.append("  <i>No workflow runs in this window.</i>")
-    return header + repo_blocks, chart_rows
+    summary = {"account": account, "ok": total_ok, "fail": total_fail, "other": total_other, "rate": rate}
+    return header + repo_blocks, chart_rows, summary
 
 
-def render_chart(rows: list[dict], out_path: str, title: str) -> None:
+def render_charts(rows: list[dict], summaries: list[dict], out_path: str, title: str) -> None:
     if not rows:
         return
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, max(4.0, 0.55 * len(rows) + 1.8)), dpi=150)
+
     labels = [r["label"] for r in rows]
     oks = [r["ok"] for r in rows]
     fails = [r["fail"] for r in rows]
     others = [r["other"] for r in rows]
+    y = list(range(len(labels)))
 
-    fig, ax = plt.subplots(figsize=(10, max(3.5, 0.55 * len(rows) + 1.5)), dpi=150)
-    y = range(len(labels))
-    ax.barh(y, oks, color="#22c55e", label="Success")
-    ax.barh(y, fails, left=oks, color="#ef4444", label="Failure")
-    left_other = [o + f for o, f in zip(oks, fails)]
-    ax.barh(y, others, left=left_other, color="#f59e0b", label="Other/Queued")
+    ax1.barh(y, oks, color="#22c55e", label="Success")
+    ax1.barh(y, fails, left=oks, color="#ef4444", label="Failure")
+    ax1.barh(y, others, left=[o + f for o, f in zip(oks, fails)], color="#f59e0b", label="Other")
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels, fontsize=8.5)
+    ax1.invert_yaxis()
+    ax1.set_xlabel("Runs")
+    ax1.set_title("Runs by Repository", fontsize=10, fontweight="bold")
+    ax1.legend(loc="lower right", fontsize=8)
+    ax1.grid(axis="x", linestyle="--", alpha=0.4)
 
-    ax.set_yticks(list(y))
-    ax.set_yticklabels(labels, fontsize=9)
-    ax.invert_yaxis()
-    ax.set_xlabel("Runs")
-    ax.set_title(title, fontsize=11, fontweight="bold")
-    ax.legend(loc="lower right")
-    ax.grid(axis="x", linestyle="--", alpha=0.4)
+    acc_names = [s["account"] for s in summaries]
+    acc_rates = [s["rate"] for s in summaries]
+    bars = ax2.bar(acc_names, acc_rates, color=["#3b82f6", "#8b5cf6"], width=0.5)
+    ax2.set_ylim(0, 110)
+    ax2.set_ylabel("Success Rate (%)")
+    ax2.set_title("Account Success Rate (%)", fontsize=10, fontweight="bold")
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    for bar, rate in zip(bars, acc_rates):
+        ax2.text(bar.get_x() + bar.get_width() / 2, rate + 2, f"{rate}%", ha="center", fontweight="bold", fontsize=9)
+
+    fig.suptitle(title, fontsize=12, fontweight="bold")
     plt.tight_layout()
     fig.savefig(out_path)
     plt.close(fig)
@@ -180,22 +208,24 @@ def main() -> None:
     hours = int(os.environ.get("LOOKBACK_HOURS", "24"))
 
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-    all_lines = [f"<b>🤖 GitHub Actions Daily Analytics</b>\n🕒 {now_ist}"]
+    all_lines = [f"<b>🤖 GitHub Actions Analytics</b>\n🕒 {now_ist}"]
     all_rows: list[dict] = []
+    summaries: list[dict] = []
     for acc in ACCOUNTS:
         all_lines.append("")
-        lines, rows = collect_account_analytics(acc, gh_token, hours=hours)
+        lines, rows, summary = collect_account_analytics(acc, gh_token, hours=hours)
         all_lines.extend(lines)
         all_rows.extend(rows)
+        summaries.append(summary)
 
     chart_path = "/tmp/gh_analytics.png"
     if all_rows:
-        render_chart(all_rows, chart_path, f"GitHub Actions (Last {hours}h · {now_ist})")
-        send_telegram_photo(tg_token, tg_chat_id, chart_path, f"📊 GitHub Actions Chart ({now_ist})")
+        render_charts(all_rows, summaries, chart_path, f"GitHub Actions Analytics (Last {hours}h · {now_ist})")
+        send_telegram_photo(tg_token, tg_chat_id, chart_path, f"📊 GitHub Actions Analytics ({now_ist})")
 
     for chunk in chunk_lines(all_lines):
         send_telegram(tg_token, tg_chat_id, chunk)
-    print("Analytics chart & report sent to Telegram.")
+    print("Analytics charts & report sent to Telegram.")
 
 
 if __name__ == "__main__":
