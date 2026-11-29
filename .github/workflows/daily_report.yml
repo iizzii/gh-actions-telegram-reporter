@@ -2,7 +2,8 @@ name: Daily GitHub Actions Telegram Report
 
 on:
   schedule:
-    - cron: "30 15 * * *" # 9:00 PM IST daily
+    - cron: "30 5 * * *"  # 11:00 AM IST daily
+    - cron: "30 17 * * *" # 11:00 PM IST daily
   workflow_dispatch:
     inputs:
       lookback_hours:
