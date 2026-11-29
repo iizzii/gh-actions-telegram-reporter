@@ -1,0 +1,29 @@
+name: Daily GitHub Actions Telegram Report
+
+on:
+  schedule:
+    - cron: "30 15 * * *" # 9:00 PM IST daily
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: "Hours to look back"
+        required: false
+        default: "24"
+        type: string
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      GH_PAT: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+      LOOKBACK_HOURS: ${{ inputs.lookback_hours || '24' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Send GitHub Actions report to Telegram
+        run: python3 report.py
