@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Fetch GitHub Actions analytics for DEVizzi and iizzii and send a rich summary to Telegram."""
+
 from __future__ import annotations
 
 import json
@@ -37,11 +39,11 @@ def status_icon(conclusion: str | None, status: str | None) -> str:
     return "⚪"
 
 
-def collect_account_report(account: str, gh_token: str, hours: int = 24) -> list[str]:
+def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> list[str]:
     cutoff = datetime.now(IST) - timedelta(hours=hours)
-    lines = [f"<b>📦 {account}</b> (last {hours}h)"]
     repos = gh_get(f"/users/{account}/repos?per_page=100", gh_token)
-    found_any = False
+    total_ok = total_fail = total_other = 0
+    repo_blocks: list[str] = []
 
     for repo_obj in sorted(repos, key=lambda r: r["name"].lower()):
         repo = repo_obj["name"]
@@ -50,7 +52,8 @@ def collect_account_report(account: str, gh_token: str, hours: int = 24) -> list
         except urllib.error.HTTPError:
             continue
 
-        repo_lines = []
+        r_ok = r_fail = r_other = 0
+        run_lines: list[str] = []
         for wf in wfs:
             wf_name = wf["path"].split("/")[-1]
             try:
@@ -65,20 +68,38 @@ def collect_account_report(account: str, gh_token: str, hours: int = 24) -> list
                 dt = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).astimezone(IST)
                 if dt < cutoff:
                     continue
-                icon = status_icon(r.get("conclusion"), r.get("status"))
+                concl = r.get("conclusion")
+                stat = r.get("status")
+                if concl == "success":
+                    r_ok += 1
+                elif concl == "failure":
+                    r_fail += 1
+                else:
+                    r_other += 1
+                icon = status_icon(concl, stat)
                 start_s = fmt_ist(r["created_at"])
                 end_s = fmt_ist(r["updated_at"]).split(" ")[1]
                 trig = r.get("event", "")
-                repo_lines.append(f"  {icon} <code>{wf_name}</code> {start_s}→{end_s} ({trig})")
+                run_lines.append(f"  {icon} <code>{wf_name}</code> {start_s}→{end_s} ({trig})")
 
-        if repo_lines:
-            found_any = True
-            lines.append(f"\n<b>• {repo}</b>")
-            lines.extend(repo_lines)
+        if run_lines:
+            total_ok += r_ok
+            total_fail += r_fail
+            total_other += r_other
+            r_tot = r_ok + r_fail + r_other
+            rate = int(round((r_ok / r_tot) * 100)) if r_tot else 0
+            repo_blocks.append(f"\n<b>• {repo}</b> ({r_ok}/{r_tot} ok · {rate}%)")
+            repo_blocks.extend(run_lines)
 
-    if not found_any:
-        lines.append("  <i>No workflow runs in this window.</i>")
-    return lines
+    tot = total_ok + total_fail + total_other
+    rate = int(round((total_ok / tot) * 100)) if tot else 0
+    header = [
+        f"<b>📦 {account}</b> (last {hours}h)",
+        f"📊 <b>{tot}</b> runs | ✅ <b>{total_ok}</b> | ❌ <b>{total_fail}</b> | ⏳ <b>{total_other}</b> | 🎯 <b>{rate}%</b>",
+    ]
+    if not repo_blocks:
+        header.append("  <i>No workflow runs in this window.</i>")
+    return header + repo_blocks
 
 
 def send_telegram(token: str, chat_id: str, text: str) -> None:
@@ -112,14 +133,14 @@ def main() -> None:
     hours = int(os.environ.get("LOOKBACK_HOURS", "24"))
 
     now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-    all_lines = [f"<b>🤖 GitHub Actions Report</b> ({now_ist})"]
+    all_lines = [f"<b>🤖 GitHub Actions Daily Analytics</b>\n🕒 {now_ist}"]
     for acc in ACCOUNTS:
         all_lines.append("")
-        all_lines.extend(collect_account_report(acc, gh_token, hours=hours))
+        all_lines.extend(collect_account_analytics(acc, gh_token, hours=hours))
 
     for chunk in chunk_lines(all_lines):
         send_telegram(tg_token, tg_chat_id, chunk)
-    print("Report sent to Telegram.")
+    print("Analytics report sent to Telegram.")
 
 
 if __name__ == "__main__":
