@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install matplotlib
-        run: pip install matplotlib
+      - name: Install Pillow for dashboard rendering
+        run: pip install pillow
       - name: Send GitHub Actions report to Telegram
         run: python3 report.py

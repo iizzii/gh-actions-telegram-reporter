@@ -1,28 +1,99 @@
 #!/usr/bin/env python3
-"""Fetch GitHub Actions analytics for DEVizzi and iizzii, render multi-panel PNG charts, and send to Telegram."""
+"""Fetch GitHub Actions & YouTube/Instagram publishing analytics and send a visual report to Telegram."""
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
-import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from typing import Any
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ACCOUNTS = ["DEVizzi", "iizzii"]
 MAX_MSG_LEN = 3900
 
+# Always include tracked media-publishing repos even if GitHub Actions dropped all cron runs in 24h.
+TRACKED_MEDIA_REPOS = [
+    "DEVizzi/comment-civilization",
+    "DEVizzi/GoeSerene",
+    "DEVizzi/call-it-arena",
+    "DEVizzi/poeminpixels",
+    "DEVizzi/toontooncastle",
+    "DEVizzi/plantgram",
+    "iizzii/CyberSecurity_Channel",
+    "iizzii/news246",
+    "iizzii/news248",
+    "iizzii/auto-recap-studio",
+]
 
-def gh_get(path: str, token: str = "") -> dict | list:
+
+@dataclass
+class PostEvent:
+    platform: str  # "youtube" | "instagram"
+    ts: datetime   # UTC
+    label: str = ""
+    url: str = ""
+
+
+@dataclass
+class RunEvent:
+    workflow: str
+    ts: datetime
+    end_ts: datetime
+    conclusion: str | None
+    status: str | None
+    event: str
+    run_id: int
+
+
+@dataclass
+class RepoReport:
+    full_name: str
+    is_media_repo: bool
+    media_note: str = ""
+    yt_posts: list[PostEvent] = field(default_factory=list)
+    ig_posts: list[PostEvent] = field(default_factory=list)
+    yt_errors: list[str] = field(default_factory=list)
+    ig_errors: list[str] = field(default_factory=list)
+    runs: list[RunEvent] = field(default_factory=list)
+
+
+def parse_iso(iso_str: str | None) -> datetime | None:
+    if not iso_str:
+        return None
+    s = str(iso_str).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def fmt_ist_time(dt: datetime) -> str:
+    return dt.astimezone(IST).strftime("%H:%M")
+
+
+def fmt_ist_short(dt: datetime) -> str:
+    return dt.astimezone(IST).strftime("%m-%d %H:%M")
+
+
+def gh_get(path: str, token: str = "") -> Any:
     url = f"https://api.github.com{path}"
-    headers = {"Accept": "application/vnd.github+json", "User-Agent": "gh-actions-telegram-reporter"}
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "gh-actions-telegram-reporter",
+    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
@@ -30,162 +101,689 @@ def gh_get(path: str, token: str = "") -> dict | list:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fmt_ist(iso_str: str) -> str:
-    return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone(IST).strftime("%m-%d %H:%M")
-
-
-def status_icon(conclusion: str | None, status: str | None) -> str:
-    if conclusion == "success":
-        return "✅"
-    if conclusion == "failure":
-        return "❌"
-    if status in ("in_progress", "queued"):
-        return "⏳"
-    return "⚪"
-
-
-def get_failed_step(account: str, repo: str, run_id: int, gh_token: str) -> str:
+def gh_get_json_file(full_name: str, file_path: str, token: str) -> Any | None:
     try:
-        jobs = gh_get(f"/repos/{account}/{repo}/actions/runs/{run_id}/jobs", gh_token).get("jobs", [])
-        for j in jobs:
-            for s in j.get("steps", []):
-                if s.get("conclusion") == "failure":
-                    return s.get("name", "unknown step")
+        obj = gh_get(f"/repos/{full_name}/contents/{file_path}", token)
+        raw = base64.b64decode(obj["content"]).decode("utf-8", errors="replace")
+        return json.loads(raw)
     except Exception:
-        pass
-    return ""
+        return None
 
 
-def collect_account_analytics(account: str, gh_token: str, hours: int = 24) -> tuple[list[str], list[dict], dict]:
-    cutoff = datetime.now(IST) - timedelta(hours=hours)
-    repos = gh_get(f"/users/{account}/repos?per_page=100", gh_token)
-    total_ok = total_fail = total_other = 0
-    repo_blocks: list[str] = []
-    chart_rows: list[dict] = []
+def gh_get_run_jobs(full_name: str, run_id: int, token: str) -> list[dict]:
+    try:
+        return gh_get(f"/repos/{full_name}/actions/runs/{run_id}/jobs?per_page=50", token).get("jobs", [])
+    except Exception:
+        return []
 
-    for repo_obj in sorted(repos, key=lambda r: r["name"].lower()):
-        repo = repo_obj["name"]
+
+def dedupe_posts(posts: list[PostEvent], window_sec: int = 600) -> list[PostEvent]:
+    ordered = sorted(posts, key=lambda p: p.ts)
+    kept: list[PostEvent] = []
+    for p in ordered:
+        if kept and p.url and any(k.url == p.url for k in kept):
+            continue
+        if kept and abs((p.ts - kept[-1].ts).total_seconds()) <= window_sec and (not p.url or not kept[-1].url):
+            if p.url and not kept[-1].url:
+                kept[-1] = p
+            continue
+        kept.append(p)
+    return kept
+
+
+def short_error_summary(err: str) -> str:
+    low = err.lower()
+    if "invalidat" in low or "expired" in low or "oauth" in low or "token" in low:
+        return "Token expired/invalid"
+    if "quota" in low:
+        return "API quota exceeded"
+    return err.strip().splitlines()[0][:48]
+
+
+def extract_from_job_steps(
+    full_name: str,
+    runs: list[RunEvent],
+    cutoff: datetime,
+    token: str,
+    yt_posts: list[PostEvent],
+    ig_posts: list[PostEvent],
+) -> None:
+    """Inspect job steps on successful publishing runs for exact upload timestamps."""
+    skip_words = ("token", "health", "keepalive", "check", "artifact", "qa", "preview")
+    for r in runs:
+        if r.conclusion != "success":
+            continue
+        wf_low = r.workflow.lower()
+        if any(w in wf_low for w in ("test", "ci", "health", "keepalive", "token", "preview", "scan")):
+            continue
+        jobs = gh_get_run_jobs(full_name, r.run_id, token)
+        for job in jobs:
+            for step in job.get("steps", []):
+                if step.get("conclusion") != "success":
+                    continue
+                name = step.get("name", "")
+                nl = name.lower()
+                if any(w in nl for w in skip_words):
+                    continue
+                ts = parse_iso(step.get("completed_at")) or r.end_ts
+                if ts < cutoff:
+                    continue
+                if "youtube" in nl and ("upload" in nl or "publish" in nl):
+                    yt_posts.append(PostEvent("youtube", ts, label=r.workflow))
+                elif "instagram" in nl and ("upload" in nl or "publish" in nl):
+                    ig_posts.append(PostEvent("instagram", ts, label=r.workflow))
+
+
+def extract_media_posts(
+    full_name: str,
+    runs: list[RunEvent],
+    cutoff: datetime,
+    token: str,
+) -> tuple[list[PostEvent], list[PostEvent], list[str], list[str], str]:
+    yt: list[PostEvent] = []
+    ig: list[PostEvent] = []
+    yt_err: list[str] = []
+    ig_err: list[str] = []
+    note = ""
+
+    if full_name == "DEVizzi/comment-civilization":
+        ws = gh_get_json_file(full_name, "state/world_state.json", token) or {}
+        valid_dates = {
+            cutoff.strftime("%Y-%m-%d"),
+            datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            cutoff.astimezone(IST).strftime("%Y-%m-%d"),
+            datetime.now(IST).strftime("%Y-%m-%d"),
+        }
+        pub_runs = [r for r in runs if r.conclusion == "success" and "daily" in r.workflow.lower()]
+        for item in ws.get("published_videos") or []:
+            item_date = str(item.get("date") or "")
+            if not isinstance(item, dict) or item_date not in valid_dates:
+                continue
+            # Match timestamp from a live run on the same UTC date
+            post_ts = None
+            for r in pub_runs:
+                if r.end_ts.strftime("%Y-%m-%d") != item_date and r.ts.strftime("%Y-%m-%d") != item_date:
+                    continue
+                for j in gh_get_run_jobs(full_name, r.run_id, token):
+                    steps = {s["name"]: s for s in j.get("steps", [])}
+                    if steps.get("Commit & push updated world state", {}).get("conclusion") == "success":
+                        post_ts = parse_iso(steps.get("Publish episode", {}).get("completed_at")) or r.end_ts
+                        break
+                if post_ts:
+                    break
+            if post_ts is None or post_ts < cutoff:
+                continue
+            day = item.get("day", "?")
+            if str(item.get("youtube_id") or "").strip():
+                yid = item["youtube_id"].strip()
+                yt.append(PostEvent("youtube", post_ts, f"Day {day}", f"https://youtu.be/{yid}"))
+            if str(item.get("instagram_id") or "").strip():
+                ig.append(PostEvent("instagram", post_ts, f"Day {day}"))
+
+    elif full_name == "DEVizzi/GoeSerene":
+        st = gh_get_json_file(full_name, "publish_state.json", token) or {}
+        for bucket in ("recent_reels", "long_videos"):
+            for item in st.get(bucket) or []:
+                ts = parse_iso(item.get("published_utc") or item.get("ts"))
+                if not ts or ts < cutoff:
+                    continue
+                title = item.get("title") or item.get("topic") or ""
+                yurl = str(item.get("youtube_short_url") or item.get("youtube_url") or "").strip()
+                iurl = str(item.get("instagram_url") or "").strip()
+                if yurl:
+                    yt.append(PostEvent("youtube", ts, title, yurl))
+                if iurl:
+                    ig.append(PostEvent("instagram", ts, title, iurl))
+
+    elif full_name == "DEVizzi/call-it-arena":
+        st = gh_get_json_file(full_name, "state/posted.json", token) or {}
+        for item in st.get("posts") or []:
+            if item.get("dry_run"):
+                continue
+            ts = parse_iso(item.get("timestamp_utc"))
+            if not ts or ts < cutoff:
+                continue
+            title = item.get("youtube_title") or item.get("format") or ""
+            yid = str(item.get("youtube_video_id") or "").strip()
+            yurl = str(item.get("youtube_url") or (f"https://youtu.be/{yid}" if yid else "")).strip()
+            iid = str(item.get("instagram_media_id") or "").strip()
+            iurl = str(item.get("instagram_url") or "").strip()
+            if yurl or yid:
+                yt.append(PostEvent("youtube", ts, title, yurl))
+            if iurl or iid:
+                ig.append(PostEvent("instagram", ts, title, iurl))
+        for rec in (st.get("season_recaps") or {}).values():
+            ts = parse_iso(rec.get("posted_utc"))
+            if ts and ts >= cutoff and (rec.get("video_id") or rec.get("url")):
+                yt.append(PostEvent("youtube", ts, rec.get("title", "Recap"), rec.get("url", "")))
+        for q in st.get("retry_queue") or []:
+            if q.get("platform") == "instagram":
+                ig_err.append(f"Pending IG retry ({q.get('seed', '')})")
+
+    elif full_name == "DEVizzi/poeminpixels":
+        st = gh_get_json_file(full_name, "data/publish_state.json", token) or {}
+        for item in (st.get("items") or {}).values():
+            title = item.get("title") or item.get("content_id") or ""
+            y = item.get("youtube") or {}
+            if y.get("status") == "published":
+                ts = parse_iso(y.get("published_at"))
+                if ts and ts >= cutoff:
+                    yt.append(PostEvent("youtube", ts, title, y.get("url", "")))
+            elif y.get("status") == "failed":
+                cts = parse_iso(item.get("created_at"))
+                if cts and cts >= cutoff and y.get("last_error"):
+                    yt_err.append(short_error_summary(y["last_error"]))
+
+            g = item.get("instagram") or {}
+            if g.get("status") == "published":
+                ts = parse_iso(g.get("published_at"))
+                if ts and ts >= cutoff:
+                    ig.append(PostEvent("instagram", ts, title, g.get("permalink", "")))
+            elif g.get("status") == "failed":
+                cts = parse_iso(item.get("created_at"))
+                if cts and cts >= cutoff and g.get("last_error"):
+                    ig_err.append(short_error_summary(g["last_error"]))
+
+    elif full_name == "DEVizzi/plantgram":
+        note = "IG Photo (no YT)"
+        for r in runs:
+            if r.conclusion != "success":
+                continue
+            for j in gh_get_run_jobs(full_name, r.run_id, token):
+                steps = {s["name"]: s for s in j.get("steps", [])}
+                commit_step = steps.get("Commit updated history.txt", {})
+                if commit_step.get("conclusion") == "success":
+                    ts = parse_iso(commit_step.get("completed_at")) or r.end_ts
+                    if ts >= cutoff:
+                        ig.append(PostEvent("instagram", ts, "Plant photo"))
+
+    elif full_name == "DEVizzi/toontooncastle":
+        eh = gh_get_json_file(full_name, "state/episode_history.json", token) or {}
+        for item in eh.get("entries") or []:
+            ts = parse_iso(item.get("published_utc"))
+            if not ts or ts < cutoff or not item.get("published"):
+                continue
+            lbl = f"S{item.get('season', 1)} R{item.get('race', item.get('day', '?'))}"
+            if str(item.get("youtube_id") or "").strip():
+                yt.append(PostEvent("youtube", ts, lbl, f"https://youtu.be/{item['youtube_id']}"))
+            if str(item.get("instagram_id") or "").strip():
+                ig.append(PostEvent("instagram", ts, lbl))
+        rec = gh_get_json_file(full_name, "state/recaps.json", token) or {}
+        for r in (rec.get("recaps") or {}).values():
+            ts = parse_iso(r.get("posted_utc"))
+            if ts and ts >= cutoff and (r.get("video_id") or r.get("url")):
+                yt.append(PostEvent("youtube", ts, r.get("title", "Recap"), r.get("url", "")))
+
+    elif full_name == "iizzii/CyberSecurity_Channel":
+        ep_st = gh_get_json_file(full_name, "data/published_history.json", token) or {}
+        for ep in ep_st.get("episodes") or []:
+            ts = parse_iso(ep.get("published_at_utc"))
+            if not ts or ts < cutoff:
+                continue
+            title = ep.get("title") or ep.get("episode_id") or ""
+            if str(ep.get("youtube_id") or "").strip():
+                yt.append(PostEvent("youtube", ts, title, ep.get("youtube_url", "")))
+            if str(ep.get("instagram_media_id") or "").strip():
+                ig.append(PostEvent("instagram", ts, title, ep.get("instagram_permalink", "")))
+        comp_st = gh_get_json_file(full_name, "data/compilations_history.json", token) or {}
+        for bucket in ("compilations", "documentaries"):
+            for doc in comp_st.get(bucket) or []:
+                ts = parse_iso(doc.get("published_at_utc"))
+                if not ts or ts < cutoff:
+                    continue
+                if str(doc.get("youtube_id") or "").strip():
+                    yt.append(PostEvent("youtube", ts, doc.get("title", bucket), doc.get("youtube_url", "")))
+        extract_from_job_steps(full_name, runs, cutoff, token, yt, ig)
+
+    elif full_name in ("iizzii/auto-recap-studio", "iizzii/news246", "iizzii/news248"):
+        if full_name == "iizzii/news246":
+            g = gh_get_json_file(full_name, "state/global.json", token) or {}
+            for s in g.get("stories") or []:
+                ts = parse_iso(s.get("published_at"))
+                vid = str(s.get("video_id") or "").strip()
+                if ts and ts >= cutoff and vid:
+                    yt.append(PostEvent("youtube", ts, s.get("headline", ""), f"https://youtu.be/{vid}"))
+        ph = gh_get_json_file(full_name, "published_history.json", token) or {}
+        for rec in ph.get("records") or []:
+            plats = rec.get("platforms") or {}
+            y = plats.get("youtube") or {}
+            if y.get("published"):
+                ts = parse_iso(y.get("published_at"))
+                if ts and ts >= cutoff:
+                    yt.append(PostEvent("youtube", ts, rec.get("work_title", ""), y.get("url", "")))
+            g = plats.get("instagram") or {}
+            if g.get("published"):
+                ts = parse_iso(g.get("published_at"))
+                if ts and ts >= cutoff:
+                    ig.append(PostEvent("instagram", ts, rec.get("work_title", ""), g.get("url", "")))
+        extract_from_job_steps(full_name, runs, cutoff, token, yt, ig)
+
+    else:
+        extract_from_job_steps(full_name, runs, cutoff, token, yt, ig)
+
+    return dedupe_posts(yt), dedupe_posts(ig), sorted(set(yt_err)), sorted(set(ig_err)), note
+
+
+def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(hours=hours)
+    tracked_set = set(TRACKED_MEDIA_REPOS)
+    seen_repos: set[str] = set()
+    repo_names: list[str] = list(TRACKED_MEDIA_REPOS)
+
+    for account in ACCOUNTS:
         try:
-            wfs = gh_get(f"/repos/{account}/{repo}/actions/workflows", gh_token).get("workflows", [])
+            repos = gh_get(f"/users/{account}/repos?per_page=100", token)
         except urllib.error.HTTPError:
             continue
+        for r in sorted(repos, key=lambda x: x["name"].lower()):
+            full = f"{account}/{r['name']}"
+            if full not in tracked_set:
+                repo_names.append(full)
 
-        r_ok = r_fail = r_other = 0
-        run_lines: list[str] = []
-        for wf in wfs:
-            wf_name = wf["path"].split("/")[-1]
-            try:
-                runs = gh_get(
-                    f"/repos/{account}/{repo}/actions/workflows/{wf['id']}/runs?per_page=5",
-                    gh_token,
-                ).get("workflow_runs", [])
-            except urllib.error.HTTPError:
+    reports: list[RepoReport] = []
+    for full in repo_names:
+        if full in seen_repos:
+            continue
+        seen_repos.add(full)
+        is_media = full in tracked_set
+        try:
+            raw_runs = gh_get(f"/repos/{full}/actions/runs?per_page=25", token).get("workflow_runs", [])
+        except urllib.error.HTTPError:
+            if is_media:
+                reports.append(RepoReport(full_name=full, is_media_repo=True))
+            continue
+
+        runs: list[RunEvent] = []
+        for r in raw_runs:
+            ts = parse_iso(r.get("created_at"))
+            if not ts or ts < cutoff:
                 continue
+            end_ts = parse_iso(r.get("updated_at")) or ts
+            runs.append(
+                RunEvent(
+                    workflow=(r.get("path") or r.get("name") or "").split("/")[-1],
+                    ts=ts,
+                    end_ts=end_ts,
+                    conclusion=r.get("conclusion"),
+                    status=r.get("status"),
+                    event=r.get("event", ""),
+                    run_id=int(r["id"]),
+                )
+            )
 
-            for r in runs:
-                dt = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")).astimezone(IST)
-                if dt < cutoff:
-                    continue
-                concl = r.get("conclusion")
-                stat = r.get("status")
-                fail_note = ""
-                if concl == "success":
-                    r_ok += 1
-                elif concl == "failure":
-                    r_fail += 1
-                    step = get_failed_step(account, repo, r["id"], gh_token)
-                    if step:
-                        fail_note = f" — <i>{step}</i>"
-                else:
-                    r_other += 1
-                icon = status_icon(concl, stat)
-                start_s = fmt_ist(r["created_at"])
-                end_s = fmt_ist(r["updated_at"]).split(" ")[1]
-                trig = r.get("event", "")
-                run_lines.append(f"  {icon} <code>{wf_name}</code> {start_s}→{end_s} ({trig}){fail_note}")
+        if not runs and not is_media:
+            continue
 
-        if run_lines:
-            total_ok += r_ok
-            total_fail += r_fail
-            total_other += r_other
-            r_tot = r_ok + r_fail + r_other
-            rate = int(round((r_ok / r_tot) * 100)) if r_tot else 0
-            repo_blocks.append(f"\n<b>• {repo}</b> ({r_ok}/{r_tot} ok · {rate}%)")
-            repo_blocks.extend(run_lines)
-            chart_rows.append({"label": f"{account}/{repo}", "ok": r_ok, "fail": r_fail, "other": r_other})
+        yt_posts, ig_posts, yt_err, ig_err, note = extract_media_posts(full, runs, cutoff, token)
+        if yt_posts or ig_posts or yt_err or ig_err:
+            is_media = True
 
-    tot = total_ok + total_fail + total_other
-    rate = int(round((total_ok / tot) * 100)) if tot else 0
-    header = [
-        f"<b>📦 {account}</b> (last {hours}h)",
-        f"📊 <b>{tot}</b> runs | ✅ <b>{total_ok}</b> | ❌ <b>{total_fail}</b> | ⏳ <b>{total_other}</b> | 🎯 <b>{rate}%</b>",
-    ]
-    if not repo_blocks:
-        header.append("  <i>No workflow runs in this window.</i>")
-    summary = {"account": account, "ok": total_ok, "fail": total_fail, "other": total_other, "rate": rate}
-    return header + repo_blocks, chart_rows, summary
+        reports.append(
+            RepoReport(
+                full_name=full,
+                is_media_repo=is_media,
+                media_note=note,
+                yt_posts=yt_posts,
+                ig_posts=ig_posts,
+                yt_errors=yt_err,
+                ig_errors=ig_err,
+                runs=runs,
+            )
+        )
 
-
-def render_charts(rows: list[dict], summaries: list[dict], out_path: str, title: str) -> None:
-    if not rows:
-        return
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, max(4.0, 0.55 * len(rows) + 1.8)), dpi=150)
-
-    labels = [r["label"] for r in rows]
-    oks = [r["ok"] for r in rows]
-    fails = [r["fail"] for r in rows]
-    others = [r["other"] for r in rows]
-    y = list(range(len(labels)))
-
-    ax1.barh(y, oks, color="#22c55e", label="Success")
-    ax1.barh(y, fails, left=oks, color="#ef4444", label="Failure")
-    ax1.barh(y, others, left=[o + f for o, f in zip(oks, fails)], color="#f59e0b", label="Other")
-    ax1.set_yticks(y)
-    ax1.set_yticklabels(labels, fontsize=8.5)
-    ax1.invert_yaxis()
-    ax1.set_xlabel("Runs")
-    ax1.set_title("Runs by Repository", fontsize=10, fontweight="bold")
-    ax1.legend(loc="lower right", fontsize=8)
-    ax1.grid(axis="x", linestyle="--", alpha=0.4)
-
-    acc_names = [s["account"] for s in summaries]
-    acc_rates = [s["rate"] for s in summaries]
-    bars = ax2.bar(acc_names, acc_rates, color=["#3b82f6", "#8b5cf6"], width=0.5)
-    ax2.set_ylim(0, 110)
-    ax2.set_ylabel("Success Rate (%)")
-    ax2.set_title("Account Success Rate (%)", fontsize=10, fontweight="bold")
-    ax2.grid(axis="y", linestyle="--", alpha=0.4)
-    for bar, rate in zip(bars, acc_rates):
-        ax2.text(bar.get_x() + bar.get_width() / 2, rate + 2, f"{rate}%", ha="center", fontweight="bold", fontsize=9)
-
-    fig.suptitle(title, fontsize=12, fontweight="bold")
-    plt.tight_layout()
-    fig.savefig(out_path)
-    plt.close(fig)
+    # Sort: media repos with posts first, then other media repos, then non-media repos
+    reports.sort(
+        key=lambda rp: (
+            0 if rp.is_media_repo else 1,
+            0 if (rp.yt_posts or rp.ig_posts) else 1,
+            -(len(rp.yt_posts) + len(rp.ig_posts)),
+            rp.full_name.lower(),
+        )
+    )
+    return reports
 
 
-def send_telegram_photo(token: str, chat_id: str, photo_path: str, caption: str) -> None:
-    subprocess.run(
+def load_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+
+    candidates = (
         [
-            "curl", "-fsSL", "-X", "POST",
-            f"https://api.telegram.org/bot{token}/sendPhoto",
-            "-F", f"chat_id={chat_id}",
-            "-F", f"photo=@{photo_path}",
-            "-F", f"caption={caption[:1024]}",
-        ],
-        check=True,
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | None:
+    """Render a crisp dark-mode 24h social publishing + timeline dashboard PNG."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+
+    media_reports = [r for r in reports if r.is_media_repo]
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc - timedelta(hours=hours)
+    now_ist = now_utc.astimezone(IST)
+
+    width = 1480
+    header_h = 185
+    table_head_h = 44
+    row_h = 68
+    footer_h = 64
+    height = header_h + table_head_h + max(1, len(media_reports)) * row_h + footer_h
+
+    bg = (11, 16, 32)
+    panel = (19, 27, 46)
+    row_even = (15, 23, 42)
+    row_odd = (20, 30, 52)
+    border = (39, 52, 78)
+    txt_main = (241, 245, 249)
+    txt_dim = (148, 163, 184)
+    yt_red = (239, 68, 68)
+    ig_pink = (236, 72, 153)
+    ok_green = (34, 197, 94)
+    warn_amber = (245, 158, 11)
+    mute_slate = (71, 85, 105)
+
+    img = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(img)
+
+    f_title = load_font(28, bold=True)
+    f_sub = load_font(16, bold=False)
+    f_kpi_val = load_font(28, bold=True)
+    f_kpi_lbl = load_font(13, bold=True)
+    f_head = load_font(14, bold=True)
+    f_repo = load_font(17, bold=True)
+    f_small = load_font(13, bold=False)
+    f_pill = load_font(13, bold=True)
+    f_tick = load_font(11, bold=False)
+
+    # Header
+    draw.text((32, 22), "VIDEO PUBLISHING & GITHUB ACTIONS MONITOR", fill=txt_main, font=f_title)
+    draw.text(
+        (32, 58),
+        f"Window: {fmt_ist_short(cutoff_utc)} -> {fmt_ist_short(now_utc)} IST  (Last {hours}h)",
+        fill=txt_dim,
+        font=f_sub,
     )
 
+    # KPI Cards
+    yt_total = sum(len(r.yt_posts) for r in media_reports)
+    ig_total = sum(len(r.ig_posts) for r in media_reports)
+    both_repos = sum(1 for r in media_reports if r.yt_posts and r.ig_posts)
+    issues = sum(1 for r in media_reports if r.ig_errors or r.yt_errors or any(x.conclusion == "failure" for x in r.runs))
+    cards = [
+        ("TRACKED REPOS", str(len(media_reports)), (56, 189, 248)),
+        ("YOUTUBE POSTS", f"{yt_total} ({sum(1 for r in media_reports if r.yt_posts)} repos)", yt_red),
+        ("INSTAGRAM POSTS", f"{ig_total} ({sum(1 for r in media_reports if r.ig_posts)} repos)", ig_pink),
+        ("DUAL POSTED", f"{both_repos} / {len(media_reports)}", ok_green),
+        ("ISSUES / ERRORS", str(issues), warn_amber if issues else ok_green),
+    ]
+    card_w = (width - 64 - 16 * (len(cards) - 1)) // len(cards)
+    for i, (lbl, val, accent) in enumerate(cards):
+        cx = 32 + i * (card_w + 16)
+        cy = 92
+        draw.rounded_rectangle([cx, cy, cx + card_w, cy + 74], radius=10, fill=panel, outline=border, width=1)
+        draw.rounded_rectangle([cx, cy, cx + card_w, cy + 5], radius=3, fill=accent)
+        draw.text((cx + 14, cy + 14), lbl, fill=txt_dim, font=f_kpi_lbl)
+        draw.text((cx + 14, cy + 36), val, fill=txt_main, font=f_kpi_val if len(val) < 8 else f_repo)
 
-def send_telegram(token: str, chat_id: str, text: str) -> None:
+    # Table Header
+    col_repo = 32
+    col_yt = 365
+    col_ig = 555
+    col_tl = 755
+    tl_w = 570
+    col_runs = 1355
+    ty = header_h
+
+    draw.rectangle([24, ty, width - 24, ty + table_head_h], fill=panel)
+    draw.line([24, ty + table_head_h, width - 24, ty + table_head_h], fill=border, width=1)
+    draw.text((col_repo, ty + 14), "REPOSITORY", fill=txt_dim, font=f_head)
+    draw.text((col_yt, ty + 14), "YOUTUBE", fill=txt_dim, font=f_head)
+    draw.text((col_ig, ty + 14), "INSTAGRAM", fill=txt_dim, font=f_head)
+    draw.text((col_tl, ty + 14), f"24H TIMELINE (IST · ENDING {now_ist.strftime('%H:%M')})", fill=txt_dim, font=f_head)
+    draw.text((col_runs, ty + 14), "RUNS", fill=txt_dim, font=f_head)
+
+    def draw_pill(x: int, y: int, text: str, fg: tuple[int, int, int], bg_c: tuple[int, int, int]) -> None:
+        draw.rounded_rectangle([x, y, x + 170, y + 32], radius=7, fill=bg_c, outline=fg, width=1)
+        draw.text((x + 10, y + 8), text, fill=fg, font=f_pill)
+
+    # Rows
+    for idx, rp in enumerate(media_reports):
+        ry = header_h + table_head_h + idx * row_h
+        rbg = row_even if idx % 2 == 0 else row_odd
+        draw.rectangle([24, ry, width - 24, ry + row_h], fill=rbg)
+        draw.line([24, ry + row_h, width - 24, ry + row_h], fill=border, width=1)
+
+        # Repo name + note
+        draw.text((col_repo, ry + 14), rp.full_name, fill=txt_main, font=f_repo)
+        sub = rp.media_note if rp.media_note else "Video (YT + IG)"
+        draw.text((col_repo, ry + 38), sub, fill=txt_dim, font=f_small)
+
+        # YouTube pill
+        if rp.yt_posts:
+            times = ", ".join(fmt_ist_time(p.ts) for p in rp.yt_posts[:2])
+            if len(rp.yt_posts) > 2:
+                times += f" +{len(rp.yt_posts)-2}"
+            draw_pill(col_yt, ry + 18, f"YES  {times}", (254, 202, 202), (69, 20, 28))
+        elif rp.yt_errors:
+            draw_pill(col_yt, ry + 18, "ERR  Failed", (253, 186, 116), (67, 28, 16))
+        elif "no yt" in rp.media_note.lower():
+            draw_pill(col_yt, ry + 18, "N/A  IG Only", txt_dim, (30, 41, 59))
+        else:
+            draw_pill(col_yt, ry + 18, "NO   0 posts", txt_dim, (30, 41, 59))
+
+        # Instagram pill
+        if rp.ig_posts:
+            times = ", ".join(fmt_ist_time(p.ts) for p in rp.ig_posts[:2])
+            if len(rp.ig_posts) > 2:
+                times += f" +{len(rp.ig_posts)-2}"
+            draw_pill(col_ig, ry + 18, f"YES  {times}", (251, 207, 232), (74, 20, 56))
+        elif rp.ig_errors:
+            err_lbl = "ERR  Token" if "token" in rp.ig_errors[0].lower() else "ERR  Retry/Fail"
+            draw_pill(col_ig, ry + 18, err_lbl, (253, 186, 116), (67, 28, 16))
+        else:
+            draw_pill(col_ig, ry + 18, "NO   0 posts", txt_dim, (30, 41, 59))
+
+        # 24h Timeline strip
+        track_y = ry + 34
+        draw.line([col_tl, track_y, col_tl + tl_w, track_y], fill=border, width=2)
+        for h_step in range(0, hours + 1, 3):
+            gx = col_tl + int((h_step / hours) * tl_w)
+            draw.line([gx, ry + 16, gx, ry + 52], fill=(30, 41, 59), width=1)
+            if idx == len(media_reports) - 1:
+                tick_dt = cutoff_utc + timedelta(hours=h_step)
+                draw.text((gx - 14, ry + 52), fmt_ist_time(tick_dt), fill=txt_dim, font=f_tick)
+
+        def x_for(dt: datetime) -> int:
+            frac = max(0.0, min(1.0, (dt - cutoff_utc).total_seconds() / (hours * 3600)))
+            return col_tl + int(frac * tl_w)
+
+        # Workflow runs (small ticks)
+        for r in rp.runs:
+            rx = x_for(r.ts)
+            rc = (220, 38, 38) if r.conclusion == "failure" else mute_slate
+            draw.ellipse([rx - 3, track_y - 3, rx + 3, track_y + 3], fill=rc)
+
+        # YT & IG post markers
+        for p in rp.yt_posts:
+            px = x_for(p.ts)
+            draw.ellipse([px - 7, track_y - 13, px + 7, track_y + 1], fill=yt_red, outline=txt_main, width=1)
+            draw.text((px - 14, ry + 6), fmt_ist_time(p.ts), fill=(254, 202, 202), font=f_tick)
+        for p in rp.ig_posts:
+            px = x_for(p.ts)
+            draw.ellipse([px - 7, track_y - 1, px + 7, track_y + 13], fill=ig_pink, outline=txt_main, width=1)
+            if not any(abs((p.ts - yp.ts).total_seconds()) < 1800 for yp in rp.yt_posts):
+                draw.text((px - 14, ry + 48), fmt_ist_time(p.ts), fill=(251, 207, 232), font=f_tick)
+
+        # Runs column
+        r_tot = len(rp.runs)
+        r_ok = sum(1 for r in rp.runs if r.conclusion == "success")
+        r_fail = sum(1 for r in rp.runs if r.conclusion == "failure")
+        r_txt = f"{r_ok}/{r_tot} ok" if r_tot else "0 runs"
+        r_col = warn_amber if (r_fail or r_tot == 0) else ok_green
+        draw.text((col_runs, ry + 24), r_txt, fill=r_col, font=f_pill)
+
+    # Footer legend
+    fy = height - footer_h + 22
+    legend = [
+        (yt_red, "YouTube Video Posted"),
+        (ig_pink, "Instagram Posted"),
+        (mute_slate, "Workflow Run (No Post)"),
+        ((220, 38, 38), "Failed Run"),
+    ]
+    lx = 32
+    for col, label in legend:
+        draw.ellipse([lx, fy + 2, lx + 12, fy + 14], fill=col)
+        draw.text((lx + 18, fy), label, fill=txt_dim, font=f_small)
+        lx += 210
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def format_post_times(posts: list[PostEvent]) -> str:
+    if not posts:
+        return "❌ No"
+    parts = []
+    for p in posts:
+        t = fmt_ist_time(p.ts)
+        parts.append(f'<a href="{p.url}">{t} IST</a>' if p.url else f"{t} IST")
+    return "✅ " + ", ".join(parts)
+
+
+def build_telegram_summary(reports: list[RepoReport], hours: int = 24) -> list[str]:
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+    media_reports = [r for r in reports if r.is_media_repo]
+    other_reports = [r for r in reports if not r.is_media_repo]
+
+    yt_posts = sum(len(r.yt_posts) for r in media_reports)
+    ig_posts = sum(len(r.ig_posts) for r in media_reports)
+    yt_repos = sum(1 for r in media_reports if r.yt_posts)
+    ig_repos = sum(1 for r in media_reports if r.ig_posts)
+
+    lines = [
+        f"<b>📊 Social Publishing &amp; Actions Report (Last {hours}h)</b>",
+        f"🕒 {now_ist}",
+        f"🎬 <b>YouTube:</b> {yt_posts} posts ({yt_repos}/{len(media_reports)} repos) | 📸 <b>Instagram:</b> {ig_posts} posts ({ig_repos}/{len(media_reports)} repos)",
+        "",
+        "<b>📦 Video &amp; Social Repositories</b>",
+    ]
+
+    alerts: list[str] = []
+    for rp in media_reports:
+        r_ok = sum(1 for r in rp.runs if r.conclusion == "success")
+        r_fail = sum(1 for r in rp.runs if r.conclusion == "failure")
+        r_tot = len(rp.runs)
+        if rp.yt_posts and rp.ig_posts:
+            badge = "🟢"
+        elif rp.yt_posts or rp.ig_posts:
+            badge = "🟡"
+        else:
+            badge = "🔴"
+
+        note_s = f" <i>({rp.media_note})</i>" if rp.media_note else ""
+        lines.append(f'\n{badge} <b><a href="https://github.com/{rp.full_name}">{rp.full_name}</a></b>{note_s}')
+
+        if "no yt" in rp.media_note.lower():
+            lines.append("  • YouTube: ⚪ N/A (IG-only repo)")
+        else:
+            yt_str = format_post_times(rp.yt_posts)
+            if not rp.yt_posts and rp.yt_errors:
+                yt_str += f" ({'; '.join(rp.yt_errors)})"
+            lines.append(f"  • YouTube: {yt_str}")
+
+        ig_str = format_post_times(rp.ig_posts)
+        if not rp.ig_posts and rp.ig_errors:
+            ig_str += f" ({'; '.join(rp.ig_errors)})"
+        lines.append(f"  • Instagram: {ig_str}")
+        lines.append(f"  • Runs (24h): {r_ok}/{r_tot} ok" + (f" · ❌ {r_fail} failed" if r_fail else ""))
+
+        if rp.ig_errors:
+            alerts.append(f"• <b>{rp.full_name}</b> (IG): {'; '.join(rp.ig_errors)}")
+        if rp.yt_errors:
+            alerts.append(f"• <b>{rp.full_name}</b> (YT): {'; '.join(rp.yt_errors)}")
+        if r_tot == 0:
+            alerts.append(f"• <b>{rp.full_name}</b>: 0 workflow runs in last {hours}h")
+
+    if alerts:
+        lines.append("\n<b>⚠️ Attention Needed</b>")
+        lines.extend(alerts)
+
+    if other_reports:
+        lines.append("\n<b>⚙️ Other Active Repos (24h)</b>")
+        for rp in other_reports:
+            r_ok = sum(1 for r in rp.runs if r.conclusion == "success")
+            lines.append(f"  • <code>{rp.full_name}</code>: {r_ok}/{len(rp.runs)} ok")
+
+    return lines
+
+
+def send_telegram_text(token: str, chat_id: str, text: str) -> None:
     payload = urllib.parse.urlencode(
-        {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true"}
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
+        }
     ).encode("utf-8")
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload, method="POST")
     with urllib.request.urlopen(req, timeout=20) as resp:
         res = json.loads(resp.read().decode("utf-8"))
         if not res.get("ok"):
             raise RuntimeError(f"Telegram API error: {res}")
+
+
+def send_telegram_photo(token: str, chat_id: str, png_bytes: bytes, caption: str) -> None:
+    boundary = uuid.uuid4().hex
+    parts: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+        )
+
+    add_field("chat_id", chat_id)
+    add_field("caption", caption[:1024])
+    add_field("parse_mode", "HTML")
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"dashboard.png\"\r\n"
+        f"Content-Type: image/png\r\n\r\n".encode("utf-8")
+        + png_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+        if not res.get("ok"):
+            raise RuntimeError(f"Telegram sendPhoto error: {res}")
 
 
 def chunk_lines(lines: list[str]) -> list[str]:
@@ -207,25 +805,19 @@ def main() -> None:
     gh_token = os.environ.get("GH_PAT", "").strip()
     hours = int(os.environ.get("LOOKBACK_HOURS", "24"))
 
-    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-    all_lines = [f"<b>🤖 GitHub Actions Analytics</b>\n🕒 {now_ist}"]
-    all_rows: list[dict] = []
-    summaries: list[dict] = []
-    for acc in ACCOUNTS:
-        all_lines.append("")
-        lines, rows, summary = collect_account_analytics(acc, gh_token, hours=hours)
-        all_lines.extend(lines)
-        all_rows.extend(rows)
-        summaries.append(summary)
+    reports = collect_reports(gh_token, hours=hours)
+    png_bytes = render_dashboard_png(reports, hours=hours)
+    if png_bytes:
+        now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
+        media = [r for r in reports if r.is_media_repo]
+        yt_n = sum(len(r.yt_posts) for r in media)
+        ig_n = sum(len(r.ig_posts) for r in media)
+        caption = f"<b>📊 24h Video Publishing Dashboard</b> ({now_ist})\n🎬 YouTube: <b>{yt_n}</b> | 📸 Instagram: <b>{ig_n}</b>"
+        send_telegram_photo(tg_token, tg_chat_id, png_bytes, caption)
 
-    chart_path = "/tmp/gh_analytics.png"
-    if all_rows:
-        render_charts(all_rows, summaries, chart_path, f"GitHub Actions Analytics (Last {hours}h · {now_ist})")
-        send_telegram_photo(tg_token, tg_chat_id, chart_path, f"📊 GitHub Actions Analytics ({now_ist})")
-
-    for chunk in chunk_lines(all_lines):
-        send_telegram(tg_token, tg_chat_id, chunk)
-    print("Analytics charts & report sent to Telegram.")
+    for chunk in chunk_lines(build_telegram_summary(reports, hours=hours)):
+        send_telegram_text(tg_token, tg_chat_id, chunk)
+    print("Visual social & GitHub Actions report sent to Telegram.")
 
 
 if __name__ == "__main__":
