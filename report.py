@@ -63,6 +63,9 @@ class RepoReport:
     yt_errors: list[str] = field(default_factory=list)
     ig_errors: list[str] = field(default_factory=list)
     runs: list[RunEvent] = field(default_factory=list)
+    yt_token_health: str = ""
+    ig_token_health: str = ""
+    token_alerts: list[str] = field(default_factory=list)
 
 
 def parse_iso(iso_str: str | None) -> datetime | None:
@@ -115,6 +118,88 @@ def gh_get_run_jobs(full_name: str, run_id: int, token: str) -> list[dict]:
         return gh_get(f"/repos/{full_name}/actions/runs/{run_id}/jobs?per_page=50", token).get("jobs", [])
     except Exception:
         return []
+
+
+_IG_SECRET_NAMES = ("IG_ACCESS_TOKEN", "INSTAGRAM_ACCESS_TOKEN", "IG_TOKEN", "META_ACCESS_TOKEN")
+_YT_SECRET_NAMES = ("YT_REFRESH_TOKEN", "YOUTUBE_REFRESH_TOKEN", "YT_GLOBAL_REFRESH_TOKEN", "YT_TOKEN", "YOUTUBE_TOKEN_JSON")
+_AUTH_ERR_KEYWORDS = (
+    "invalid_grant", "expired", "oauthexception", "error 190", "token",
+    "unauthorized", "401", "403", "revoked", "refresh", "auth",
+)
+
+
+def gh_get_repo_secrets(full_name: str, token: str) -> dict[str, datetime] | None:
+    """Return {secret_name: updated_at_utc} via GitHub Actions Secrets metadata API, or None if inaccessible."""
+    try:
+        data = gh_get(f"/repos/{full_name}/actions/secrets?per_page=100", token)
+        out: dict[str, datetime] = {}
+        for item in data.get("secrets", []):
+            name = str(item.get("name") or "").strip()
+            ts = parse_iso(item.get("updated_at"))
+            if name and ts:
+                out[name] = ts
+        return out
+    except Exception:
+        return None
+
+
+def _has_auth_error(errors: list[str]) -> bool:
+    blob = " ".join(errors).lower()
+    return any(kw in blob for kw in _AUTH_ERR_KEYWORDS)
+
+
+def assess_token_health(rp: RepoReport, secrets_map: dict[str, datetime] | None, now: datetime) -> None:
+    """Populate YT/IG token health badges and expiry/auth alerts on *rp*."""
+    # YouTube token health
+    if "no yt" in rp.media_note.lower():
+        rp.yt_token_health = "⚪ N/A"
+    elif _has_auth_error(rp.yt_errors):
+        rp.yt_token_health = "🔴 AUTH ERR"
+        rp.token_alerts.append(f"• <b>{rp.full_name}</b> (YT token): auth/refresh error detected")
+    elif rp.yt_posts:
+        rp.yt_token_health = "🟢 OK (live)"
+    elif secrets_map is not None:
+        yt_ts = next((secrets_map[k] for k in _YT_SECRET_NAMES if k in secrets_map), None)
+        if yt_ts is not None:
+            age_d = max(0, (now - yt_ts).days)
+            rp.yt_token_health = f"🟢 OK (set {age_d}d ago)"
+        else:
+            rp.yt_token_health = "⚪ No secret"
+    else:
+        rp.yt_token_health = "🟡 Unverified"
+
+    # Instagram token health (Meta long-lived tokens expire after 60 days)
+    if _has_auth_error(rp.ig_errors):
+        rp.ig_token_health = "🔴 EXPIRED/ERR"
+        rp.token_alerts.append(f"• <b>{rp.full_name}</b> (IG token): auth/expired error detected")
+    elif secrets_map is not None:
+        ig_ts = next((secrets_map[k] for k in _IG_SECRET_NAMES if k in secrets_map), None)
+        if ig_ts is not None:
+            age_d = max(0, (now - ig_ts).days)
+            days_left = 60 - age_d
+            if rp.ig_posts:
+                if days_left <= 10:
+                    rp.ig_token_health = f"🟡 OK (~{max(0, days_left)}d left)"
+                    rp.token_alerts.append(f"• <b>{rp.full_name}</b> (IG token): refresh soon (~{max(0, days_left)}d left)")
+                else:
+                    rp.ig_token_health = f"🟢 OK (~{days_left}d left)"
+            else:
+                if days_left <= 0:
+                    rp.ig_token_health = f"🔴 EXPIRED (~{-days_left}d ago)"
+                    rp.token_alerts.append(f"• <b>{rp.full_name}</b> (IG token): likely expired (~{-days_left}d past 60d)")
+                elif days_left <= 10:
+                    rp.ig_token_health = f"🟡 EXPIRING ({days_left}d left)"
+                    rp.token_alerts.append(f"• <b>{rp.full_name}</b> (IG token): expiring in ~{days_left}d")
+                else:
+                    rp.ig_token_health = f"🟢 OK (~{days_left}d left)"
+        elif rp.ig_posts:
+            rp.ig_token_health = "🟢 OK (live)"
+        else:
+            rp.ig_token_health = "⚪ No secret"
+    elif rp.ig_posts:
+        rp.ig_token_health = "🟢 OK (live)"
+    else:
+        rp.ig_token_health = "🟡 Unverified"
 
 
 def dedupe_posts(posts: list[PostEvent], window_sec: int = 600) -> list[PostEvent]:
@@ -419,18 +504,20 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
         if yt_posts or ig_posts or yt_err or ig_err:
             is_media = True
 
-        reports.append(
-            RepoReport(
-                full_name=full,
-                is_media_repo=is_media,
-                media_note=note,
-                yt_posts=yt_posts,
-                ig_posts=ig_posts,
-                yt_errors=yt_err,
-                ig_errors=ig_err,
-                runs=runs,
-            )
+        rp = RepoReport(
+            full_name=full,
+            is_media_repo=is_media,
+            media_note=note,
+            yt_posts=yt_posts,
+            ig_posts=ig_posts,
+            yt_errors=yt_err,
+            ig_errors=ig_err,
+            runs=runs,
         )
+        if is_media:
+            secrets_map = gh_get_repo_secrets(full, token)
+            assess_token_health(rp, secrets_map, now)
+        reports.append(rp)
 
     # Sort: media repos with posts first, then other media repos, then non-media repos
     reports.sort(
@@ -715,12 +802,15 @@ def build_telegram_summary(reports: list[RepoReport], hours: int = 24) -> list[s
         if not rp.ig_posts and rp.ig_errors:
             ig_str += f" ({'; '.join(rp.ig_errors)})"
         lines.append(f"  • Instagram: {ig_str}")
+        if rp.yt_token_health or rp.ig_token_health:
+            lines.append(f"  • Tokens: YT {rp.yt_token_health} | IG {rp.ig_token_health}")
         lines.append(f"  • Runs (24h): {r_ok}/{r_tot} ok" + (f" · ❌ {r_fail} failed" if r_fail else ""))
 
         if rp.ig_errors:
             alerts.append(f"• <b>{rp.full_name}</b> (IG): {'; '.join(rp.ig_errors)}")
         if rp.yt_errors:
             alerts.append(f"• <b>{rp.full_name}</b> (YT): {'; '.join(rp.yt_errors)}")
+        alerts.extend(rp.token_alerts)
         if r_tot == 0:
             alerts.append(f"• <b>{rp.full_name}</b>: 0 workflow runs in last {hours}h")
 
