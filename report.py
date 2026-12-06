@@ -449,6 +449,15 @@ def extract_media_posts(
     return dedupe_posts(yt), dedupe_posts(ig), sorted(set(yt_err)), sorted(set(ig_err)), note
 
 
+def token_for_owner(owner_or_full: str, fallback: str) -> str:
+    owner = owner_or_full.split("/", 1)[0].strip().lower()
+    if owner == "devizzi":
+        return os.environ.get("GH_PAT_DEVIZZI", "").strip() or fallback
+    if owner == "iizzii":
+        return os.environ.get("GH_PAT_IIZZII", "").strip() or fallback
+    return fallback
+
+
 def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
     now_utc = datetime.now(timezone.utc)
     cutoff = now_utc - timedelta(hours=hours)
@@ -457,8 +466,9 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
     repo_names: list[str] = list(TRACKED_MEDIA_REPOS)
 
     for account in ACCOUNTS:
+        acct_tok = token_for_owner(account, token)
         try:
-            repos = gh_get(f"/users/{account}/repos?per_page=100", token)
+            repos = gh_get(f"/users/{account}/repos?per_page=100", acct_tok)
         except urllib.error.HTTPError:
             continue
         for r in sorted(repos, key=lambda x: x["name"].lower()):
@@ -472,8 +482,9 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
             continue
         seen_repos.add(full)
         is_media = full in tracked_set
+        repo_tok = token_for_owner(full, token)
         try:
-            raw_runs = gh_get(f"/repos/{full}/actions/runs?per_page=25", token).get("workflow_runs", [])
+            raw_runs = gh_get(f"/repos/{full}/actions/runs?per_page=25", repo_tok).get("workflow_runs", [])
         except urllib.error.HTTPError:
             if is_media:
                 reports.append(RepoReport(full_name=full, is_media_repo=True))
@@ -500,7 +511,7 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
         if not runs and not is_media:
             continue
 
-        yt_posts, ig_posts, yt_err, ig_err, note = extract_media_posts(full, runs, cutoff, token)
+        yt_posts, ig_posts, yt_err, ig_err, note = extract_media_posts(full, runs, cutoff, repo_tok)
         if yt_posts or ig_posts or yt_err or ig_err:
             is_media = True
 
@@ -515,8 +526,8 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
             runs=runs,
         )
         if is_media:
-            secrets_map = gh_get_repo_secrets(full, token)
-            assess_token_health(rp, secrets_map, datetime.now(timezone.utc))
+            secrets_map = gh_get_repo_secrets(full, repo_tok)
+            assess_token_health(rp, secrets_map, now_utc)
         reports.append(rp)
 
     # Sort: media repos with posts first, then other media repos, then non-media repos

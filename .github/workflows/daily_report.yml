@@ -17,6 +17,8 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GH_PAT: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+      GH_PAT_IIZZII: ${{ secrets.GH_PAT_IIZZII }}
+      GH_PAT_DEVIZZI: ${{ secrets.GH_PAT_DEVIZZI }}
       LOOKBACK_HOURS: ${{ inputs.lookback_hours || '24' }}
     steps:
       - uses: actions/checkout@v4
