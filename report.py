@@ -516,7 +516,7 @@ def collect_reports(token: str, hours: int = 24) -> list[RepoReport]:
         )
         if is_media:
             secrets_map = gh_get_repo_secrets(full, token)
-            assess_token_health(rp, secrets_map, now)
+            assess_token_health(rp, secrets_map, datetime.now(timezone.utc))
         reports.append(rp)
 
     # Sort: media repos with posts first, then other media repos, then non-media repos
