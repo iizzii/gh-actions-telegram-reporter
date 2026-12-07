@@ -586,18 +586,24 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
     footer_h = 64
     height = header_h + table_head_h + max(1, len(media_reports)) * row_h + footer_h
 
-    bg = (11, 16, 32)
-    panel = (19, 27, 46)
-    row_even = (15, 23, 42)
-    row_odd = (20, 30, 52)
-    border = (39, 52, 78)
-    txt_main = (241, 245, 249)
-    txt_dim = (148, 163, 184)
-    yt_red = (239, 68, 68)
-    ig_pink = (236, 72, 153)
-    ok_green = (34, 197, 94)
-    warn_amber = (245, 158, 11)
-    mute_slate = (71, 85, 105)
+    # Dark Slate Semantic Palette (RED reserved strictly for errors/failures)
+    bg = (11, 17, 32)             # #0B1120 canvas background
+    panel = (17, 24, 39)          # #111827 card / table background
+    row_even = (17, 24, 39)       # #111827 even row
+    row_odd = (21, 31, 50)        # #151F32 zebra striping
+    border = (30, 41, 59)         # #1E293B dividers / gridlines / timeline axis
+    txt_main = (248, 250, 252)    # #F8FAFC primary text
+    txt_dim = (148, 163, 184)     # #94A3B8 secondary text
+    txt_muted = (100, 116, 139)   # #64748B muted text (axis labels)
+
+    yt_cyan = (56, 189, 248)      # #38BDF8 YouTube accent
+    ig_violet = (192, 132, 252)   # #C084FC Instagram accent
+    ok_green = (16, 185, 129)     # #10B981 Emerald Green (KPI / healthy)
+    runs_ok = (52, 211, 153)      # #34D399 100% ok runs
+    runs_warn = (251, 191, 36)    # #FBBF24 partial failures (>50% and <100% ok)
+    runs_fail = (248, 113, 113)   # #F87171 heavy failures (<=50% ok)
+    err_red = (239, 68, 68)       # #EF4444 Signal Red (errors / failed runs only)
+    mute_slate = (71, 85, 105)    # #475569 workflow run (no post) / N/A text
 
     img = Image.new("RGB", (width, height), bg)
     draw = ImageDraw.Draw(img)
@@ -610,6 +616,7 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
     f_repo = load_font(17, bold=True)
     f_small = load_font(13, bold=False)
     f_pill = load_font(13, bold=True)
+    f_pill_sub = load_font(13, bold=False)
     f_tick = load_font(11, bold=False)
 
     # Header
@@ -627,11 +634,11 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
     both_repos = sum(1 for r in media_reports if r.yt_posts and r.ig_posts)
     issues = sum(1 for r in media_reports if r.ig_errors or r.yt_errors or any(x.conclusion == "failure" for x in r.runs))
     cards = [
-        ("TRACKED REPOS", str(len(media_reports)), (56, 189, 248)),
-        ("YOUTUBE POSTS", f"{yt_total} ({sum(1 for r in media_reports if r.yt_posts)} repos)", yt_red),
-        ("INSTAGRAM POSTS", f"{ig_total} ({sum(1 for r in media_reports if r.ig_posts)} repos)", ig_pink),
+        ("TRACKED REPOS", str(len(media_reports)), txt_dim),
+        ("YOUTUBE POSTS", f"{yt_total} ({sum(1 for r in media_reports if r.yt_posts)} repos)", yt_cyan),
+        ("INSTAGRAM POSTS", f"{ig_total} ({sum(1 for r in media_reports if r.ig_posts)} repos)", ig_violet),
         ("DUAL POSTED", f"{both_repos} / {len(media_reports)}", ok_green),
-        ("ISSUES / ERRORS", str(issues), warn_amber if issues else ok_green),
+        ("ISSUES / ERRORS", str(issues), err_red if issues else ok_green),
     ]
     card_w = (width - 64 - 16 * (len(cards) - 1)) // len(cards)
     for i, (lbl, val, accent) in enumerate(cards):
@@ -654,14 +661,32 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
     draw.rectangle([24, ty, width - 24, ty + table_head_h], fill=panel)
     draw.line([24, ty + table_head_h, width - 24, ty + table_head_h], fill=border, width=1)
     draw.text((col_repo, ty + 14), "REPOSITORY", fill=txt_dim, font=f_head)
-    draw.text((col_yt, ty + 14), "YOUTUBE", fill=txt_dim, font=f_head)
-    draw.text((col_ig, ty + 14), "INSTAGRAM", fill=txt_dim, font=f_head)
+    draw.ellipse([col_yt, ty + 17, col_yt + 8, ty + 25], fill=yt_cyan)
+    draw.text((col_yt + 14, ty + 14), "YOUTUBE", fill=txt_dim, font=f_head)
+    draw.ellipse([col_ig, ty + 17, col_ig + 8, ty + 25], fill=ig_violet)
+    draw.text((col_ig + 14, ty + 14), "INSTAGRAM", fill=txt_dim, font=f_head)
     draw.text((col_tl, ty + 14), f"24H TIMELINE (IST · ENDING {now_ist.strftime('%H:%M')})", fill=txt_dim, font=f_head)
     draw.text((col_runs, ty + 14), "RUNS", fill=txt_dim, font=f_head)
 
-    def draw_pill(x: int, y: int, text: str, fg: tuple[int, int, int], bg_c: tuple[int, int, int]) -> None:
-        draw.rounded_rectangle([x, y, x + 170, y + 32], radius=7, fill=bg_c, outline=fg, width=1)
-        draw.text((x + 10, y + 8), text, fill=fg, font=f_pill)
+    def draw_pill(
+        x: int,
+        y: int,
+        lead: str,
+        detail: str,
+        lead_fg: tuple[int, int, int],
+        detail_fg: tuple[int, int, int],
+        bg_c: tuple[int, int, int],
+        outline_c: tuple[int, int, int],
+    ) -> None:
+        draw.rounded_rectangle([x, y, x + 170, y + 32], radius=7, fill=bg_c, outline=outline_c, width=1)
+        draw.text((x + 10, y + 8), lead, fill=lead_fg, font=f_pill)
+        if detail:
+            lead_w = draw.textlength(lead + "  ", font=f_pill)
+            draw.text((x + 10 + int(lead_w), y + 8), detail, fill=detail_fg, font=f_pill_sub)
+
+    def draw_fail_cross(cx: int, cy: int, half: int = 4) -> None:
+        draw.line([cx - half, cy - half, cx + half, cy + half], fill=err_red, width=2)
+        draw.line([cx - half, cy + half, cx + half, cy - half], fill=err_red, width=2)
 
     # Rows
     for idx, rp in enumerate(media_reports):
@@ -680,76 +705,106 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
             times = ", ".join(fmt_ist_time(p.ts) for p in rp.yt_posts[:2])
             if len(rp.yt_posts) > 2:
                 times += f" +{len(rp.yt_posts)-2}"
-            draw_pill(col_yt, ry + 18, f"YES  {times}", (254, 202, 202), (69, 20, 28))
+            draw_pill(col_yt, ry + 18, "YES", times, yt_cyan, (224, 242, 254), (12, 45, 66), (2, 132, 199))
         elif rp.yt_errors:
-            draw_pill(col_yt, ry + 18, "ERR  Failed", (253, 186, 116), (67, 28, 16))
+            draw_pill(col_yt, ry + 18, "ERR", "Failed", err_red, (254, 226, 226), (59, 18, 25), err_red)
         elif "no yt" in rp.media_note.lower():
-            draw_pill(col_yt, ry + 18, "N/A  IG Only", txt_dim, (30, 41, 59))
+            draw_pill(col_yt, ry + 18, "N/A", "IG Only", mute_slate, mute_slate, (15, 23, 42), border)
         else:
-            draw_pill(col_yt, ry + 18, "NO   0 posts", txt_dim, (30, 41, 59))
+            draw_pill(col_yt, ry + 18, "NO", "0 posts", (203, 213, 225), txt_muted, border, (51, 65, 85))
 
         # Instagram pill
         if rp.ig_posts:
             times = ", ".join(fmt_ist_time(p.ts) for p in rp.ig_posts[:2])
             if len(rp.ig_posts) > 2:
                 times += f" +{len(rp.ig_posts)-2}"
-            draw_pill(col_ig, ry + 18, f"YES  {times}", (251, 207, 232), (74, 20, 56))
+            draw_pill(col_ig, ry + 18, "YES", times, ig_violet, (243, 232, 255), (39, 23, 61), (147, 51, 234))
         elif rp.ig_errors:
-            err_lbl = "ERR  Token" if "token" in rp.ig_errors[0].lower() else "ERR  Retry/Fail"
-            draw_pill(col_ig, ry + 18, err_lbl, (253, 186, 116), (67, 28, 16))
+            err_detail = "Token" if "token" in rp.ig_errors[0].lower() else "Retry/Fail"
+            draw_pill(col_ig, ry + 18, "ERR", err_detail, err_red, (254, 226, 226), (59, 18, 25), err_red)
         else:
-            draw_pill(col_ig, ry + 18, "NO   0 posts", txt_dim, (30, 41, 59))
+            draw_pill(col_ig, ry + 18, "NO", "0 posts", (203, 213, 225), txt_muted, border, (51, 65, 85))
 
         # 24h Timeline strip
         track_y = ry + 34
         draw.line([col_tl, track_y, col_tl + tl_w, track_y], fill=border, width=2)
         for h_step in range(0, hours + 1, 3):
             gx = col_tl + int((h_step / hours) * tl_w)
-            draw.line([gx, ry + 16, gx, ry + 52], fill=(30, 41, 59), width=1)
+            draw.line([gx, ry + 16, gx, ry + 52], fill=border, width=1)
             if idx == len(media_reports) - 1:
                 tick_dt = cutoff_utc + timedelta(hours=h_step)
-                draw.text((gx - 14, ry + 52), fmt_ist_time(tick_dt), fill=txt_dim, font=f_tick)
+                draw.text((gx - 14, ry + 52), fmt_ist_time(tick_dt), fill=txt_muted, font=f_tick)
 
         def x_for(dt: datetime) -> int:
             frac = max(0.0, min(1.0, (dt - cutoff_utc).total_seconds() / (hours * 3600)))
             return col_tl + int(frac * tl_w)
 
-        # Workflow runs (small ticks)
+        # Workflow runs (small muted dots for non-failures, red 'x' cross for failures)
         for r in rp.runs:
             rx = x_for(r.ts)
-            rc = (220, 38, 38) if r.conclusion == "failure" else mute_slate
-            draw.ellipse([rx - 3, track_y - 3, rx + 3, track_y + 3], fill=rc)
+            if r.conclusion == "failure":
+                draw_fail_cross(rx, track_y, half=4)
+            else:
+                draw.ellipse([rx - 3, track_y - 3, rx + 3, track_y + 3], fill=mute_slate)
 
-        # YT & IG post markers
-        for p in rp.yt_posts:
+        # YT & IG post markers with basic timestamp label collision avoidance
+        yt_sorted = sorted(rp.yt_posts, key=lambda p: p.ts)
+        last_yt_right = -10**9
+        for p in yt_sorted:
             px = x_for(p.ts)
-            draw.ellipse([px - 7, track_y - 13, px + 7, track_y + 1], fill=yt_red, outline=txt_main, width=1)
-            draw.text((px - 14, ry + 6), fmt_ist_time(p.ts), fill=(254, 202, 202), font=f_tick)
-        for p in rp.ig_posts:
+            draw.ellipse([px - 7, track_y - 13, px + 7, track_y + 1], fill=yt_cyan, outline=bg, width=1)
+            lbl = fmt_ist_time(p.ts)
+            lw = int(draw.textlength(lbl, font=f_tick))
+            lx = max(col_tl, min(px - lw // 2, col_tl + tl_w - lw))
+            if lx < last_yt_right + 4:
+                lx = min(last_yt_right + 4, col_tl + tl_w - lw)
+            draw.text((lx, ry + 5), lbl, fill=(224, 242, 254), font=f_tick)
+            last_yt_right = lx + lw
+
+        ig_sorted = sorted(rp.ig_posts, key=lambda p: p.ts)
+        last_ig_right = -10**9
+        for p in ig_sorted:
             px = x_for(p.ts)
-            draw.ellipse([px - 7, track_y - 1, px + 7, track_y + 13], fill=ig_pink, outline=txt_main, width=1)
+            draw.ellipse([px - 7, track_y - 1, px + 7, track_y + 13], fill=ig_violet, outline=bg, width=1)
             if not any(abs((p.ts - yp.ts).total_seconds()) < 1800 for yp in rp.yt_posts):
-                draw.text((px - 14, ry + 48), fmt_ist_time(p.ts), fill=(251, 207, 232), font=f_tick)
+                lbl = fmt_ist_time(p.ts)
+                lw = int(draw.textlength(lbl, font=f_tick))
+                lx = max(col_tl, min(px - lw // 2, col_tl + tl_w - lw))
+                if lx < last_ig_right + 4:
+                    lx = min(last_ig_right + 4, col_tl + tl_w - lw)
+                draw.text((lx, ry + 49), lbl, fill=(243, 232, 255), font=f_tick)
+                last_ig_right = lx + lw
 
-        # Runs column
+        # Runs column (semantic coloring)
         r_tot = len(rp.runs)
         r_ok = sum(1 for r in rp.runs if r.conclusion == "success")
-        r_fail = sum(1 for r in rp.runs if r.conclusion == "failure")
         r_txt = f"{r_ok}/{r_tot} ok" if r_tot else "0 runs"
-        r_col = warn_amber if (r_fail or r_tot == 0) else ok_green
+        if r_tot == 0:
+            r_col = txt_muted
+        elif r_ok == r_tot:
+            r_col = runs_ok
+        elif (r_ok / r_tot) > 0.5:
+            r_col = runs_warn
+        else:
+            r_col = runs_fail
         draw.text((col_runs, ry + 24), r_txt, fill=r_col, font=f_pill)
 
-    # Footer legend
+    # Footer legend (color + shape separation)
     fy = height - footer_h + 22
     legend = [
-        (yt_red, "YouTube Video Posted"),
-        (ig_pink, "Instagram Posted"),
-        (mute_slate, "Workflow Run (No Post)"),
-        ((220, 38, 38), "Failed Run"),
+        ("yt", yt_cyan, "YouTube Video Posted"),
+        ("ig", ig_violet, "Instagram Posted"),
+        ("run", mute_slate, "Workflow Run (No Post)"),
+        ("fail", err_red, "Failed Run"),
     ]
     lx = 32
-    for col, label in legend:
-        draw.ellipse([lx, fy + 2, lx + 12, fy + 14], fill=col)
+    for kind, col, label in legend:
+        if kind in ("yt", "ig"):
+            draw.ellipse([lx, fy + 2, lx + 12, fy + 14], fill=col, outline=bg, width=1)
+        elif kind == "run":
+            draw.ellipse([lx + 3, fy + 5, lx + 9, fy + 11], fill=col)
+        else:
+            draw_fail_cross(lx + 6, fy + 8, half=4)
         draw.text((lx + 18, fy), label, fill=txt_dim, font=f_small)
         lx += 210
 
