@@ -34,6 +34,36 @@ TRACKED_MEDIA_REPOS = [
 ]
 
 
+# Publishing-only workflows per repo -> target platforms (used for Image 2 audit; excludes scans/updates/dummy runs).
+PUBLISHING_WORKFLOWS: dict[str, dict[str, tuple[str, ...]]] = {
+    "DEVizzi/comment-civilization": {"daily_civ.yml": ("YT", "IG")},
+    "DEVizzi/GoeSerene": {"post.yml": ("YT", "IG")},
+    "DEVizzi/toontooncastle": {"daily_episode.yml": ("YT", "IG")},
+    "DEVizzi/call-it-arena": {"post.yml": ("YT", "IG")},
+    "DEVizzi/poeminpixels": {"poetry_workflow.yml": ("YT", "IG")},
+    "DEVizzi/plantgram": {"post.yml": ("IG",)},
+    "iizzii/auto-recap-studio": {"daily_publisher.yml": ("YT", "IG", "FB")},
+    "iizzii/CyberSecurity_Channel": {
+        "2_render_and_publish.yml": ("YT", "IG"),
+        "6_draft_longform_documentary.yml": ("YT",),
+    },
+    "iizzii/news246": {"daily.yml": ("YT", "IG")},
+    "iizzii/news248": {"daily.yml": ("YT", "IG")},
+}
+
+
+@dataclass
+class PublishActionEvent:
+    full_name: str
+    workflow: str
+    run_id: int
+    ts: datetime
+    end_ts: datetime
+    conclusion: str  # "success" | "failure" | "timed_out" | "in_progress"
+    platforms: dict[str, str]  # platform -> "ok" | "fail" | "na"
+    detail: str = ""
+
+
 @dataclass
 class PostEvent:
     platform: str  # "youtube" | "instagram"
@@ -813,6 +843,261 @@ def render_dashboard_png(reports: list[RepoReport], hours: int = 24) -> bytes | 
     return buf.getvalue()
 
 
+def collect_publish_actions(reports: list[RepoReport], token: str) -> list[PublishActionEvent]:
+    """Filter GitHub Actions runs to ONLY live publishing runs (YT/IG/FB), ignoring dry-runs & updates."""
+    import re
+
+    dry_step_re = re.compile(
+        r"commit.*state|push.*state|stage.*instagram|publish.*youtube|publish.*instagram|upload.*youtube|upload.*instagram",
+        re.IGNORECASE,
+    )
+    actions: list[PublishActionEvent] = []
+
+    for rp in reports:
+        wf_map = PUBLISHING_WORKFLOWS.get(rp.full_name)
+        if not wf_map:
+            continue
+        repo_tok = token_for_owner(rp.full_name, token)
+        for r in rp.runs:
+            targets = wf_map.get(r.workflow)
+            if not targets:
+                continue
+            # Ignore code-push updates and cancelled runs
+            if r.event == "push" or r.conclusion in ("cancelled", "skipped"):
+                continue
+            conc = r.conclusion or r.status or "unknown"
+            if conc not in ("success", "failure", "timed_out", "in_progress", "queued"):
+                continue
+
+            jobs = gh_get_run_jobs(rp.full_name, r.run_id, repo_tok)
+            steps = [s for j in jobs for s in (j.get("steps") or [])]
+
+            # Ignore dummy / dry-run / token-check runs that succeeded by skipping live publish/commit steps
+            if conc == "success" and any(
+                s.get("conclusion") == "skipped" and dry_step_re.search(s.get("name") or "")
+                for s in steps
+            ):
+                continue
+
+            # Determine per-platform status
+            plat_status: dict[str, str] = {"YT": "na", "IG": "na", "FB": "na"}
+            failed_steps = [
+                s.get("name", "")
+                for s in steps
+                if s.get("conclusion") in ("failure", "timed_out")
+            ]
+
+            for plat in targets:
+                if conc == "success":
+                    # Check if a matching post was recorded near this run
+                    if plat == "YT":
+                        matched = any(abs((p.ts - r.end_ts).total_seconds()) < 7200 for p in rp.yt_posts)
+                        plat_status[plat] = "ok" if (matched or not rp.yt_errors) else "fail"
+                    elif plat == "IG":
+                        matched = any(abs((p.ts - r.end_ts).total_seconds()) < 7200 for p in rp.ig_posts)
+                        plat_status[plat] = "ok" if (matched or not rp.ig_errors) else "fail"
+                    else:
+                        plat_status[plat] = "ok"
+                elif conc in ("failure", "timed_out"):
+                    # If a platform already succeeded before another step failed, mark it ok
+                    if plat == "YT" and any(abs((p.ts - r.end_ts).total_seconds()) < 7200 for p in rp.yt_posts):
+                        plat_status[plat] = "ok"
+                    elif plat == "IG" and any(abs((p.ts - r.end_ts).total_seconds()) < 7200 for p in rp.ig_posts):
+                        plat_status[plat] = "ok"
+                    else:
+                        plat_status[plat] = "fail"
+                else:
+                    plat_status[plat] = "ok"
+
+            if conc in ("failure", "timed_out"):
+                fail_name = failed_steps[0] if failed_steps else "Workflow failed"
+                detail = f"Failed: {fail_name[:44]}"
+            elif conc in ("in_progress", "queued"):
+                detail = "Currently running..."
+            else:
+                failed_plats = [p for p in targets if plat_status[p] == "fail"]
+                if failed_plats:
+                    detail = f"Partial: {'/'.join(failed_plats)} error"
+                else:
+                    detail = f"Published ({', '.join(targets)})"
+
+            actions.append(
+                PublishActionEvent(
+                    full_name=rp.full_name,
+                    workflow=r.workflow,
+                    run_id=r.run_id,
+                    ts=r.ts,
+                    end_ts=r.end_ts,
+                    conclusion=conc,
+                    platforms=plat_status,
+                    detail=detail,
+                )
+            )
+
+    # Sort newest first
+    actions.sort(key=lambda a: a.ts, reverse=True)
+    return actions
+
+
+def render_publish_actions_png(actions: list[PublishActionEvent], hours: int = 24) -> bytes | None:
+    """Render Image 2: Publishing Actions Audit (YT / IG / FB) — live publish runs only."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc - timedelta(hours=hours)
+
+    width = 1480
+    header_h = 185
+    table_head_h = 44
+    row_h = 56
+    footer_h = 54
+    display_rows = actions[:24]
+    height = header_h + table_head_h + max(1, len(display_rows)) * row_h + footer_h
+
+    # Same Dark Slate Semantic Palette
+    bg = (11, 17, 32)             # #0B1120
+    panel = (17, 24, 39)          # #111827
+    row_even = (17, 24, 39)       # #111827
+    row_odd = (21, 31, 50)        # #151F32
+    border = (30, 41, 59)         # #1E293B
+    txt_main = (248, 250, 252)    # #F8FAFC
+    txt_dim = (148, 163, 184)     # #94A3B8
+    txt_muted = (100, 116, 139)   # #64748B
+    yt_cyan = (56, 189, 248)      # #38BDF8
+    ig_violet = (192, 132, 252)   # #C084FC
+    fb_blue = (96, 165, 250)      # #60A5FA
+    ok_green = (16, 185, 129)     # #10B981
+    runs_ok = (52, 211, 153)      # #34D399
+    runs_warn = (251, 191, 36)    # #FBBF24
+    err_red = (239, 68, 68)       # #EF4444
+    mute_slate = (71, 85, 105)    # #475569
+
+    img = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(img)
+
+    f_title = load_font(28, bold=True)
+    f_sub = load_font(16, bold=False)
+    f_kpi_val = load_font(28, bold=True)
+    f_kpi_lbl = load_font(13, bold=True)
+    f_head = load_font(14, bold=True)
+    f_repo = load_font(16, bold=True)
+    f_small = load_font(13, bold=False)
+    f_pill = load_font(12, bold=True)
+
+    # Header
+    draw.text((32, 22), "PUBLISHING ACTIONS AUDIT (YT · IG · FB)", fill=txt_main, font=f_title)
+    draw.text(
+        (32, 58),
+        f"Live publishing runs only (dry-runs & updates excluded) · {fmt_ist_short(cutoff_utc)} -> {fmt_ist_short(now_utc)} IST",
+        fill=txt_dim,
+        font=f_sub,
+    )
+
+    # KPI Cards
+    total_n = len(actions)
+    ok_n = sum(1 for a in actions if a.conclusion == "success" and "fail" not in a.platforms.values())
+    fail_n = sum(1 for a in actions if a.conclusion in ("failure", "timed_out") or "fail" in a.platforms.values())
+    pct = int(round((ok_n / total_n) * 100)) if total_n else 0
+    rate_col = runs_ok if (total_n and pct == 100) else (runs_warn if pct > 50 else err_red)
+
+    cards = [
+        ("LIVE PUBLISH RUNS", str(total_n), txt_dim),
+        ("SUCCEEDED", str(ok_n), ok_green),
+        ("FAILED / PARTIAL", str(fail_n), err_red if fail_n else ok_green),
+        ("SUCCESS RATE", f"{pct}%" if total_n else "N/A", rate_col if total_n else txt_muted),
+    ]
+    card_w = (width - 64 - 16 * (len(cards) - 1)) // len(cards)
+    for i, (lbl, val, accent) in enumerate(cards):
+        cx = 32 + i * (card_w + 16)
+        cy = 92
+        draw.rounded_rectangle([cx, cy, cx + card_w, cy + 74], radius=10, fill=panel, outline=border, width=1)
+        draw.rounded_rectangle([cx, cy, cx + card_w, cy + 5], radius=3, fill=accent)
+        draw.text((cx + 14, cy + 14), lbl, fill=txt_dim, font=f_kpi_lbl)
+        draw.text((cx + 14, cy + 36), val, fill=txt_main, font=f_kpi_val)
+
+    # Table Header
+    col_time = 36
+    col_repo = 150
+    col_wf = 485
+    col_plat = 720
+    col_stat = 980
+    col_det = 1125
+    ty = header_h
+
+    draw.rectangle([24, ty, width - 24, ty + table_head_h], fill=panel)
+    draw.line([24, ty + table_head_h, width - 24, ty + table_head_h], fill=border, width=1)
+    draw.text((col_time, ty + 14), "TIME (IST)", fill=txt_dim, font=f_head)
+    draw.text((col_repo, ty + 14), "REPOSITORY", fill=txt_dim, font=f_head)
+    draw.text((col_wf, ty + 14), "WORKFLOW", fill=txt_dim, font=f_head)
+    draw.text((col_plat, ty + 14), "PLATFORMS (YT · IG · FB)", fill=txt_dim, font=f_head)
+    draw.text((col_stat, ty + 14), "OUTCOME", fill=txt_dim, font=f_head)
+    draw.text((col_det, ty + 14), "DETAILS / FAILED STEP", fill=txt_dim, font=f_head)
+
+    def draw_badge(x: int, y: int, w: int, text: str, fg: tuple[int, int, int], bg_c: tuple[int, int, int], out_c: tuple[int, int, int]) -> None:
+        draw.rounded_rectangle([x, y, x + w, y + 26], radius=6, fill=bg_c, outline=out_c, width=1)
+        tw = draw.textlength(text, font=f_pill)
+        draw.text((x + (w - tw) / 2, y + 6), text, fill=fg, font=f_pill)
+
+    if not display_rows:
+        ry = header_h + table_head_h
+        draw.rectangle([24, ry, width - 24, ry + row_h], fill=row_even)
+        draw.text((col_time, ry + 18), "No live publishing workflow runs found in this window.", fill=txt_muted, font=f_small)
+    else:
+        plat_colors = {
+            "YT": (yt_cyan, (12, 45, 66), (2, 132, 199)),
+            "IG": (ig_violet, (39, 23, 61), (147, 51, 234)),
+            "FB": (fb_blue, (18, 36, 68), (37, 99, 235)),
+        }
+        for idx, act in enumerate(display_rows):
+            ry = header_h + table_head_h + idx * row_h
+            rbg = row_even if idx % 2 == 0 else row_odd
+            draw.rectangle([24, ry, width - 24, ry + row_h], fill=rbg)
+            draw.line([24, ry + row_h, width - 24, ry + row_h], fill=border, width=1)
+
+            is_fail = act.conclusion in ("failure", "timed_out") or "fail" in act.platforms.values()
+            if is_fail:
+                draw.rectangle([24, ry + 1, 28, ry + row_h - 1], fill=err_red)
+
+            draw.text((col_time, ry + 19), fmt_ist_time(act.ts), fill=txt_main, font=f_repo)
+            draw.text((col_repo, ry + 19), act.full_name, fill=txt_main, font=f_repo)
+            draw.text((col_wf, ry + 20), act.workflow, fill=txt_dim, font=f_small)
+
+            px = col_plat
+            for plat in ("YT", "IG", "FB"):
+                st = act.platforms.get(plat, "na")
+                if st == "ok":
+                    fg, bg_c, out_c = plat_colors[plat]
+                    draw_badge(px, ry + 15, 72, f"{plat} OK", fg, bg_c, out_c)
+                elif st == "fail":
+                    draw_badge(px, ry + 15, 72, f"{plat} FAIL", err_red, (59, 18, 25), err_red)
+                else:
+                    draw_badge(px, ry + 15, 72, f"{plat} —", mute_slate, (15, 23, 42), border)
+                px += 80
+
+            if act.conclusion in ("failure", "timed_out"):
+                draw_badge(col_stat, ry + 15, 115, "FAILED", err_red, (59, 18, 25), err_red)
+            elif "fail" in act.platforms.values():
+                draw_badge(col_stat, ry + 15, 115, "PARTIAL", runs_warn, (56, 40, 12), runs_warn)
+            elif act.conclusion in ("in_progress", "queued"):
+                draw_badge(col_stat, ry + 15, 115, "RUNNING", yt_cyan, (12, 45, 66), (2, 132, 199))
+            else:
+                draw_badge(col_stat, ry + 15, 115, "SUCCESS", runs_ok, (12, 46, 36), ok_green)
+
+            draw.text((col_det, ry + 20), act.detail, fill=(254, 202, 202) if is_fail else txt_dim, font=f_small)
+
+    # Footer
+    fy = height - footer_h + 18
+    footer_note = f"Showing {len(display_rows)} of {total_n} live publishing runs · Dry-runs, scans & maintenance updates excluded"
+    draw.text((32, fy), footer_note, fill=txt_muted, font=f_small)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def format_post_times(posts: list[PostEvent]) -> str:
     if not posts:
         return "❌ No"
@@ -963,17 +1248,28 @@ def main() -> None:
 
     reports = collect_reports(gh_token, hours=hours)
     png_bytes = render_dashboard_png(reports, hours=hours)
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
     if png_bytes:
-        now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
         media = [r for r in reports if r.is_media_repo]
         yt_n = sum(len(r.yt_posts) for r in media)
         ig_n = sum(len(r.ig_posts) for r in media)
         caption = f"<b>📊 24h Video Publishing Dashboard</b> ({now_ist})\n🎬 YouTube: <b>{yt_n}</b> | 📸 Instagram: <b>{ig_n}</b>"
         send_telegram_photo(tg_token, tg_chat_id, png_bytes, caption)
 
+    pub_actions = collect_publish_actions(reports, gh_token)
+    audit_png = render_publish_actions_png(pub_actions, hours=hours)
+    if audit_png:
+        ok_n = sum(1 for a in pub_actions if a.conclusion == "success" and "fail" not in a.platforms.values())
+        fail_n = sum(1 for a in pub_actions if a.conclusion in ("failure", "timed_out") or "fail" in a.platforms.values())
+        caption2 = (
+            f"<b>🚀 Publishing Actions Audit (YT · IG · FB)</b> ({now_ist})\n"
+            f"✅ Succeeded: <b>{ok_n}</b> | ❌ Failed/Partial: <b>{fail_n}</b> (dry-runs & updates excluded)"
+        )
+        send_telegram_photo(tg_token, tg_chat_id, audit_png, caption2)
+
     for chunk in chunk_lines(build_telegram_summary(reports, hours=hours)):
         send_telegram_text(tg_token, tg_chat_id, chunk)
-    print("Visual social & GitHub Actions report sent to Telegram.")
+    print("Visual social & GitHub Actions report (2 images) sent to Telegram.")
 
 
 if __name__ == "__main__":
